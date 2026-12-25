@@ -1,7 +1,8 @@
 import express from "express";
-import fs from "fs";
+import crypto from "crypto";
 import path from "path";
 import dotenv from "dotenv";
+import bcrypt from "bcryptjs";
 import { createServer as createViteServer } from "vite";
 import {
   getStudentsFromNeon,
@@ -31,11 +32,108 @@ const PORT = 3000;
 app.use(express.json({ limit: "20mb" }));
 app.use(express.urlencoded({ extended: true, limit: "20mb" }));
 
-// Enable CORS for mobile and web requests
+// Security helpers
+const API_SECRET = process.env.API_SECRET || process.env.ADMIN_KEY;
+const SESSION_SECRET =
+  process.env.SESSION_SECRET ||
+  API_SECRET ||
+  crypto.randomBytes(32).toString("hex");
+const SCANNER_TOKEN = process.env.SCANNER_TOKEN;
+const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || "")
+  .split(",")
+  .map((o) => o.trim())
+  .filter(Boolean);
+
+function timingSafeMatch(a: string, b: string): boolean {
+  const bufA = Buffer.from(a);
+  const bufB = Buffer.from(b);
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function sanitizeUser(user: any) {
+  if (!user) return user;
+  const { password, ...safeUser } = user;
+  return safeUser;
+}
+
+function createSessionToken(payload: {
+  uid: string;
+  username: string;
+  role: string;
+  exp: number;
+}): string {
+  const data = Buffer.from(JSON.stringify(payload)).toString("base64url");
+  const sig = crypto
+    .createHmac("sha256", SESSION_SECRET)
+    .update(data)
+    .digest("base64url");
+  return `${data}.${sig}`;
+}
+
+function verifySessionToken(token: string): {
+  uid: string;
+  username: string;
+  role: string;
+  exp: number;
+} | null {
+  const parts = token.split(".");
+  if (parts.length !== 2) return null;
+  const [data, sig] = parts;
+  const expectedSig = crypto
+    .createHmac("sha256", SESSION_SECRET)
+    .update(data)
+    .digest("base64url");
+  if (!timingSafeMatch(sig, expectedSig)) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(data, "base64url").toString("utf8"));
+    if (!parsed || typeof parsed.exp !== "number" || Date.now() > parsed.exp) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function isAuthorizedRequest(req: express.Request): boolean {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith("Bearer ")) return false;
+  const token = authHeader.slice(7).trim();
+  if (!token) return false;
+  if (API_SECRET && timingSafeMatch(token, API_SECRET)) return true;
+  return verifySessionToken(token) !== null;
+}
+
+// Lightweight in-memory rate limiter for auth & scan endpoints
+const rateLimitStore = new Map<string, { count: number; resetAt: number }>();
+function checkRateLimit(key: string, maxRequests: number, windowMs: number): boolean {
+  const now = Date.now();
+  const entry = rateLimitStore.get(key);
+  if (!entry || now > entry.resetAt) {
+    rateLimitStore.set(key, { count: 1, resetAt: now + windowMs });
+    return true;
+  }
+  if (entry.count >= maxRequests) return false;
+  entry.count += 1;
+  return true;
+}
+
+// Basic security headers & CORS
 app.use((req, res, next) => {
-  res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("X-Frame-Options", "DENY");
+  res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+
+  const origin = req.headers.origin;
+  if (origin && ALLOWED_ORIGINS.length > 0 && ALLOWED_ORIGINS.includes(origin)) {
+    res.setHeader("Access-Control-Allow-Origin", origin);
+    res.setHeader("Vary", "Origin");
+  } else if (process.env.NODE_ENV !== "production" && ALLOWED_ORIGINS.length === 0) {
+    res.setHeader("Access-Control-Allow-Origin", origin || "*");
+  }
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Scanner-Token, X-Confirm-Database-Wipe");
   if (req.method === "OPTIONS") {
     res.sendStatus(200);
     return;
@@ -43,34 +141,61 @@ app.use((req, res, next) => {
   next();
 });
 
-// Protect mutating API endpoints against unauthorized calls / CSRF
-const API_SECRET = process.env.API_SECRET || process.env.ADMIN_KEY;
+// Protect API endpoints (both sensitive GET reads and mutating operations)
+const PUBLIC_GET_PATHS = new Set(["/health", "/health/", "/supabase/status", "/supabase/status/"]);
 
 app.use("/api", (req, res, next) => {
-  // Allow read operations and health/status checks
-  if (req.method === "GET" || req.method === "OPTIONS") {
+  if (req.method === "OPTIONS") {
     return next();
   }
 
-  // Allow scan endpoint from gate scanner stations
+  // Public health check endpoints
+  if (req.method === "GET" && PUBLIC_GET_PATHS.has(req.path)) {
+    return next();
+  }
+
+  // Public login endpoint (rate-limited inside handler)
+  if (req.method === "POST" && (req.path === "/auth/login" || req.path === "/auth/login/")) {
+    return next();
+  }
+
+  // Gate scanner endpoint (optionally secured by SCANNER_TOKEN + rate limiting)
   if (req.path === "/scan" || req.path === "/scan/") {
-    return next();
-  }
-
-  // Strictly enforce Bearer token if configured
-  if (API_SECRET) {
-    const authHeader = req.headers.authorization;
-    if (!authHeader || authHeader !== `Bearer ${API_SECRET}`) {
-      res.status(401).json({ error: "Unauthorized: Invalid or missing API secret" });
+    const clientIp = req.ip || req.socket.remoteAddress || "unknown";
+    if (!checkRateLimit(`scan:${clientIp}`, 120, 60_000)) {
+      res.status(429).json({ success: false, error: "Terlalu banyak permintaan scan. Coba lagi sebentar." });
       return;
     }
-  } else if (process.env.NODE_ENV === "production") {
-    // In production, strictly reject mutating API endpoints when API_SECRET is unset
-    res.status(403).json({
-      error: "Forbidden: API_SECRET must be configured in environment variables to allow mutating operations in production."
+    if (SCANNER_TOKEN) {
+      const provided = String(req.headers["x-scanner-token"] || "");
+      if (!provided || !timingSafeMatch(provided, SCANNER_TOKEN)) {
+        res.status(401).json({ success: false, error: "Unauthorized: Invalid or missing scanner token" });
+        return;
+      }
+    }
+    return next();
+  }
+
+  // Enforce Bearer API_SECRET or valid session token
+  if (isAuthorizedRequest(req)) {
+    return next();
+  }
+
+  if (API_SECRET || process.env.NODE_ENV === "production") {
+    res.status(401).json({
+      error: "Unauthorized: Token sesi atau API_SECRET diperlukan untuk mengakses endpoint ini.",
     });
     return;
   }
+
+  // Non-production without API_SECRET: still protect /users from accidental unauthenticated exposure
+  if (req.path === "/users" || req.path.startsWith("/users/")) {
+    res.status(401).json({
+      error: "Unauthorized: Endpoint pengguna memerlukan autentikasi.",
+    });
+    return;
+  }
+
   next();
 });
 
@@ -140,6 +265,84 @@ app.get("/api/health", (_req, res) => {
     neonConnected: isNeonConnected(),
     timestamp: new Date().toISOString(),
   });
+});
+
+// Server-side Authentication API
+app.post("/api/auth/login", async (req, res) => {
+  const clientIp = req.ip || req.socket.remoteAddress || "unknown";
+  if (!checkRateLimit(`login:${clientIp}`, 10, 60_000)) {
+    res.status(429).json({
+      success: false,
+      error: "Terlalu banyak percobaan login. Silakan tunggu 1 menit.",
+    });
+    return;
+  }
+
+  const { identifier, password } = req.body || {};
+  const cleanId = String(identifier || "").trim().toLowerCase();
+  const cleanPass = String(password || "");
+  if (!cleanId || !cleanPass) {
+    res.status(400).json({ success: false, error: "Username/email dan kata sandi wajib diisi." });
+    return;
+  }
+
+  const user = serverData.users.find(
+    (u) =>
+      String(u.username || "").trim().toLowerCase() === cleanId ||
+      String(u.email || "").trim().toLowerCase() === cleanId ||
+      String(u.nip || "").trim().toLowerCase() === cleanId
+  );
+
+  if (!user || user.status === "nonaktif" || !user.password) {
+    res.status(401).json({ success: false, error: "Kredensial tidak valid." });
+    return;
+  }
+
+  const stored = String(user.password).trim();
+  const isBcrypt = /^\$2[abyx]\$\d{2}\$[./A-Za-z0-9]{53}$/.test(stored);
+  const isMatch = isBcrypt
+    ? await bcrypt.compare(cleanPass, stored).catch(() => false)
+    : false;
+
+  if (!isMatch) {
+    res.status(401).json({ success: false, error: "Kredensial tidak valid." });
+    return;
+  }
+
+  const exp = Date.now() + 8 * 60 * 60 * 1000; // 8 hours
+  const token = createSessionToken({
+    uid: user.uid,
+    username: user.username,
+    role: user.role,
+    exp,
+  });
+
+  res.json({
+    success: true,
+    token,
+    expiresAt: new Date(exp).toISOString(),
+    user: sanitizeUser(user),
+  });
+});
+
+app.get("/api/auth/me", (req, res) => {
+  const authHeader = req.headers.authorization || "";
+  if (!authHeader.startsWith("Bearer ")) {
+    res.status(401).json({ error: "Unauthorized" });
+    return;
+  }
+  const token = authHeader.slice(7).trim();
+  const session = verifySessionToken(token);
+  if (!session) {
+    res.status(401).json({ error: "Sesi tidak valid atau telah berakhir." });
+    return;
+  }
+  const user = serverData.users.find((u) => u.uid === session.uid);
+  if (!user || user.status === "nonaktif") {
+    res.status(401).json({ error: "Akun tidak ditemukan atau nonaktif." });
+    return;
+  }
+  res.json({ user: sanitizeUser(user) });
 });
 
 // Database Status Endpoint (Single Source of Truth)
@@ -262,13 +465,12 @@ app.post("/api/scan", (req, res) => {
   }
 
   const rawCode = code.trim();
-  // Find student in memory cache (serverData.students)
+  // Find student in memory cache (exact match on NISN/ID/RFID UID)
   const student = serverData.students.find((s) => {
     if (s.nisn && String(s.nisn).trim() === rawCode) return true;
     if (s.id && String(s.id).trim() === rawCode) return true;
     if (s.rfidUid && isMatchingRfidUid(s.rfidUid, rawCode)) return true;
     if (s.rfid_uid && isMatchingRfidUid(s.rfid_uid, rawCode)) return true;
-    if (s.nisn && rawCode.includes(s.nisn)) return true;
     return false;
   });
 
@@ -277,6 +479,14 @@ app.post("/api/scan", (req, res) => {
       success: false,
       error: "Data siswa tidak ditemukan untuk kartu atau QR ini.",
       scannedCode: rawCode,
+    });
+    return;
+  }
+
+  if (student.status && String(student.status).toLowerCase() !== "aktif") {
+    res.status(403).json({
+      success: false,
+      error: `Presensi ditolak: status siswa "${student.nama}" saat ini tidak aktif (${student.status}).`,
     });
     return;
   }
@@ -378,7 +588,7 @@ app.post("/api/scan", (req, res) => {
     status = "Tepat Waktu";
   }
 
-  const recordId = `att-${student.nisn}-${todayStr}-${targetJenis.toLowerCase()}-${Date.now()}`;
+  const recordId = `att-${student.nisn}-${todayStr}-${targetJenis.toLowerCase()}-${crypto.randomUUID()}`;
   const newRecord = {
     id: recordId,
     studentId: student.id,
@@ -403,7 +613,7 @@ app.post("/api/scan", (req, res) => {
   if (isNeonConnected()) {
     upsertAttendanceToNeon([newRecord]).catch((e) => console.error("Neon attendance insert error:", e));
     insertLogToNeon({
-      id: `log-${Date.now()}`,
+      id: `log-${crypto.randomUUID()}`,
       action: "SCAN_PRESENSI",
       details: `Presensi ${targetJenis} (${status}) siswa ${student.nama} (${student.kelas}) via ${scanMethod || "QR"}.`,
       user: officer || "Gate Scanner",
@@ -601,9 +811,9 @@ app.post("/api/settings", (req, res) => {
   res.json({ success: true });
 });
 
-// Users API
+// Users API (never expose password hashes)
 app.get("/api/users", (_req, res) => {
-  res.json(serverData.users || []);
+  res.json((serverData.users || []).map(sanitizeUser));
 });
 
 app.post("/api/users/sync", (req, res) => {
@@ -641,6 +851,10 @@ async function startServer() {
   });
 }
 
-startServer();
+if (!process.env.VERCEL) {
+  startServer();
+} else {
+  initServerDatabase().catch((err) => console.error("Neon init error:", err));
+}
 
 export default app;

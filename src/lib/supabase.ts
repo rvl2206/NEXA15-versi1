@@ -26,9 +26,6 @@ export function sanitizeSupabaseUrl(rawUrl: string): string {
   return url.replace(/\/+$/, '');
 }
 
-const DEFAULT_SUPABASE_URL = 'https://tpxyvbfbahsjssqwubfl.supabase.co';
-const DEFAULT_SUPABASE_KEY = 'sb_publishable_oH-2538e28kbMbpk8ESZ7w_LpeIn1Jh';
-
 export function getSupabaseCredentials(): SupabaseConfig {
   let url = '';
   let key = '';
@@ -58,12 +55,6 @@ export function getSupabaseCredentials(): SupabaseConfig {
   }
   if (!key) {
     key = ((import.meta as any).env?.VITE_SUPABASE_ANON_KEY || process.env.SUPABASE_ANON_KEY || (import.meta as any).env?.VITE_SUPABASE_KEY || '').trim();
-  }
-  if (!url) {
-    url = DEFAULT_SUPABASE_URL;
-  }
-  if (!key) {
-    key = DEFAULT_SUPABASE_KEY;
   }
 
   return { url: sanitizeSupabaseUrl(url), key };

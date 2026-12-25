@@ -131,24 +131,11 @@ export const LoginModal: React.FC<LoginModalProps> = ({ onLogin, onOpenKiosk }) 
       if (res.success) {
         setForgotResult({ success: true, message: res.message });
       } else {
-        const dbUsers = store.getUsers();
-        const found = dbUsers.find(
-          (u) =>
-            (u.email && u.email.toLowerCase() === forgotEmail.trim().toLowerCase()) ||
-            (u.username && u.username.toLowerCase() === forgotEmail.trim().toLowerCase())
-        );
-
-        if (found) {
-          setForgotResult({
-            success: true,
-            message: `Akun "${found.name}" (@${found.username}) ditemukan dalam database lokal. Silakan hubungi Administrator / Super Admin untuk mereset kata sandi Anda melalui panel Manajemen Akun.`,
-          });
-        } else {
-          setForgotResult({
-            success: false,
-            message: res.message || 'Email/Username tidak ditemukan. Jika Anda staf/guru yang dibuatkan akun secara manual, silakan hubungi Administrator sekolah.',
-          });
-        }
+        setForgotResult({
+          success: true,
+          message:
+            'Jika akun tersebut terdaftar, tautan pemulihan telah dikirim. Untuk akun staf/guru yang dikelola secara lokal, silakan hubungi Administrator sekolah untuk mereset kata sandi melalui panel Manajemen Akun.',
+        });
       }
     } catch (err: any) {
       setForgotResult({

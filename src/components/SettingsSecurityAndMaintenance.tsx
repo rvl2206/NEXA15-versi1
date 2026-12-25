@@ -47,8 +47,8 @@ export const SettingsSecurityAndMaintenance: React.FC<SettingsSecurityAndMainten
       return;
     }
 
-    if (newPassword.length < 5) {
-      setPassError('Kata sandi baru minimal harus 5 karakter.');
+    if (newPassword.length < 8) {
+      setPassError('Kata sandi baru minimal harus 8 karakter.');
       return;
     }
 
@@ -84,11 +84,19 @@ export const SettingsSecurityAndMaintenance: React.FC<SettingsSecurityAndMainten
       toast.info('Database Kosong', 'Database siswa sudah kosong.');
       return;
     }
+    const confirmed = window.confirm(
+      `PERINGATAN: Anda akan menghapus seluruh ${studentCount} data siswa dari database. Tindakan ini tidak dapat dibatalkan. Lanjutkan?`
+    );
+    if (!confirmed) return;
     store.deleteAllStudents();
     toast.success(`Berhasil menghapus seluruh ${studentCount} data siswa dari database!`);
   };
 
   const handleClearAllDatabase = async () => {
+    const confirmed = window.confirm(
+      'PERINGATAN KRITIS: Seluruh data siswa, absensi, dan log (server & lokal) akan dikosongkan permanen. Lanjutkan?'
+    );
+    if (!confirmed) return;
     setIsClearingCache(true);
     await store.clearAllDatabase();
     setSettings(store.getSettings());
@@ -177,7 +185,7 @@ export const SettingsSecurityAndMaintenance: React.FC<SettingsSecurityAndMainten
                   type={showPassword ? 'text' : 'password'}
                   value={newPassword}
                   onChange={(e) => setNewPassword(e.target.value)}
-                  placeholder="Password baru (min. 5 karakter)..."
+                  placeholder="Password baru (min. 8 karakter)..."
                   autoComplete="new-password"
                   autoCorrect="off"
                   autoCapitalize="none"

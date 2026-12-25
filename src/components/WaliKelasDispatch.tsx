@@ -380,11 +380,17 @@ export const WaliKelasDispatch: React.FC<WaliKelasDispatchProps> = ({
       if (printArea) {
         const win = window.open('', '_blank', 'width=900,height=950');
         if (win) {
+          const safeName = String(item.student?.nama || 'Siswa')
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;');
           win.document.write(`
             <!DOCTYPE html>
             <html>
               <head>
-                <title>Lembar Disposisi Siswa - ${item.student.nama}</title>
+                <title>Lembar Disposisi Siswa - ${safeName}</title>
                 <meta charset="utf-8" />
                 <script src="https://cdn.tailwindcss.com"></script>
                 <style>

@@ -138,7 +138,9 @@ export const comparePasswordSync = (
  * @returns Bcrypt hashed string
  */
 export const ensureHashedPassword = (password: string): string => {
-  if (!password) return hashPasswordSync('admin123');
+  if (!password || !password.trim()) {
+    throw new Error('Password string cannot be empty.');
+  }
   if (isHashedPassword(password)) return password.trim();
   return hashPasswordSync(password.trim());
 };

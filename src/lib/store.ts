@@ -1726,8 +1726,8 @@ class AppStore {
     if (!isOldMatch) {
       return { success: false, message: 'Password lama tidak sesuai.' };
     }
-    if (!newPass || newPass.length < 3) {
-      return { success: false, message: 'Password baru minimal 3 karakter.' };
+    if (!newPass || newPass.length < 8) {
+      return { success: false, message: 'Password baru minimal 8 karakter.' };
     }
 
     const hashedNewPass = await hashPassword(newPass);
